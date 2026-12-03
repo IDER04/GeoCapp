@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import plotly.graph_objects as go
@@ -31,6 +33,14 @@ METRIC_CODES = {
 # de i18n via METRIC_CODES ci-dessus.
 METRICS = ["Attractivité", "Risque maîtrisé", "Croissance", "Stabilité devise"]
 
+# Contour complet du Maroc (Sahara occidental inclus). Le fond de carte Plotly
+# livre MAR et ESH en deux polygones séparés : seul MAR était coloré, ce qui
+# coupait le pays en deux. Ce fichier dissout leur arc commun, à partir du même
+# TopoJSON que le fond de carte (les frontières voisines coïncident donc).
+MOROCCO_ISO3 = "MAR"
+MOROCCO_GEOJSON_FILE = Path(__file__).resolve().parent.parent / "data" / "geo" / "morocco.geojson"
+MOROCCO_GEOJSON = json.loads(MOROCCO_GEOJSON_FILE.read_text(encoding="utf-8"))
+
 # Bornes géographiques approximatives (lon_min, lon_max, lat_min, lat_max)
 # pour recentrer la carte sur le pays sélectionné (clé interne des pays).
 # Encadrements volontairement larges : pédagogiques, pas cartographiques.
@@ -42,7 +52,7 @@ COUNTRY_BOUNDS: dict[str, tuple[float, float, float, float]] = {
     "germany": (5, 16.5, 46.5, 55.5),
     "brazil": (-75, -33, -35, 7),
     "india": (66, 91, 6, 37),
-    "morocco": (-14, 6, 26, 37),
+    "morocco": (-20, 2, 19, 37.5),
     "saudi": (34, 57, 15, 33),
     "south_africa": (15.5, 33.5, -35.5, -21.5),
     "uae": (50.5, 57, 21.5, 27),
@@ -80,10 +90,12 @@ def _selected_country_id(event: dict[str, Any], rows: list[dict[str, Any]]) -> s
             if row["country"].get("iso3") == iso:
                 return row["country"]["id"]
         # Repli : position du point dans la série choropleth.
-        index = point.get("point_index") or point.get("point_number")
+        index = point.get("point_index", point.get("point_number"))  # 0 est un index valide
         if isinstance(index, int):
+            curve = point.get("curve_number") or point.get("curveNumber") or 0
+            series = _map_series(rows)
             try:
-                return rows[index]["country"]["id"]
+                return series[curve][index]["country"]["id"]
             except (IndexError, KeyError):
                 continue
     return None
@@ -141,6 +153,14 @@ def _rows(profile: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _map_series(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Lignes par trace choropleth : fond de carte standard, puis Maroc
+    (géométrie propre). L'ordre est celui des traces de la figure."""
+    standard = [r for r in rows if r["country"].get("iso3") != MOROCCO_ISO3]
+    morocco = [r for r in rows if r["country"].get("iso3") == MOROCCO_ISO3]
+    return [series for series in (standard, morocco) if series]
+
+
 def _map_figure(
     rows: list[dict[str, Any]],
     metric: str,
@@ -148,54 +168,63 @@ def _map_figure(
     selected_id: str | None = None,
 ) -> go.Figure:
     metric_label = t(f"map.metric.{METRIC_CODES[metric]}")
-    values = [_metric_value(row["country"], metric, profile) for row in rows]
-    custom = [
-        [
-            row["country"]["name"],
-            f"{row['score']:.0f}",
-            f"{row['ke']:.1f} %",
-            f"{row['risk']:.0f}",
-            t(f"verdict.{i18n.verdict_key(row['verdict'])}"),
+    traces = []
+    for position, series in enumerate(_map_series(rows)):
+        values = [_metric_value(row["country"], metric, profile) for row in series]
+        custom = [
+            [
+                row["country"]["name"],
+                f"{row['score']:.0f}",
+                f"{row['ke']:.1f} %",
+                f"{row['risk']:.0f}",
+                t(f"verdict.{i18n.verdict_key(row['verdict'])}"),
+            ]
+            for row in series
         ]
-        for row in rows
-    ]
-    line_colors = [charts.OBSIDIAN if row["country"]["id"] == selected_id else charts.WHITE for row in rows]
-    line_widths = [2.2 if row["country"]["id"] == selected_id else 0.8 for row in rows]
-    fig = go.Figure(
-        go.Choropleth(
-            locations=[row["country"]["iso3"] for row in rows],
-            z=values,
-            customdata=custom,
-            locationmode="ISO-3",
-            colorscale=[
-                [0.0, "#E9E9E6"],
-                [0.35, charts.LIGHT],
-                [0.65, charts.SLATE],
-                [1.0, charts.OBSIDIAN],
-            ],
-            zmin=0,
-            zmax=100,
-            marker_line_color=line_colors,
-            marker_line_width=line_widths,
-            colorbar=dict(
-                title=dict(text=metric_label, font=dict(color=charts.SLATE, size=11)),
-                thickness=8,
-                len=0.62,
-                x=1.01,
-                tickfont=dict(color=charts.SLATE, size=9),
-                outlinewidth=0,
-                bgcolor="rgba(0,0,0,0)",
-            ),
-            hovertemplate=(
-                "<b>%{customdata[0]}</b><br>"
-                + f"{metric_label} : %{{z:.0f}}/100<br>"
-                + f"{t('map.hover.score')} %{{customdata[1]}}/100<br>"
-                + f"{t('map.hover.ke')} %{{customdata[2]}}<br>"
-                + f"{t('map.hover.risk')} %{{customdata[3]}}/100<br>"
-                + f"{t('map.hover.verdict')} %{{customdata[4]}}<extra></extra>"
-            ),
+        line_colors = [charts.OBSIDIAN if row["country"]["id"] == selected_id else charts.WHITE for row in series]
+        line_widths = [2.2 if row["country"]["id"] == selected_id else 0.8 for row in series]
+        if series[0]["country"].get("iso3") == MOROCCO_ISO3:
+            geometry = dict(geojson=MOROCCO_GEOJSON, featureidkey="id", locationmode="geojson-id")
+        else:
+            geometry = dict(locationmode="ISO-3")
+        traces.append(
+            go.Choropleth(
+                locations=[row["country"]["iso3"] for row in series],
+                z=values,
+                customdata=custom,
+                **geometry,
+                colorscale=[
+                    [0.0, "#E9E9E6"],
+                    [0.35, charts.LIGHT],
+                    [0.65, charts.SLATE],
+                    [1.0, charts.OBSIDIAN],
+                ],
+                zmin=0,
+                zmax=100,
+                marker_line_color=line_colors,
+                marker_line_width=line_widths,
+                # Une seule échelle de couleur, commune aux traces.
+                showscale=position == 0,
+                colorbar=dict(
+                    title=dict(text=metric_label, font=dict(color=charts.SLATE, size=11)),
+                    thickness=8,
+                    len=0.62,
+                    x=1.01,
+                    tickfont=dict(color=charts.SLATE, size=9),
+                    outlinewidth=0,
+                    bgcolor="rgba(0,0,0,0)",
+                ),
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b><br>"
+                    + f"{metric_label} : %{{z:.0f}}/100<br>"
+                    + f"{t('map.hover.score')} %{{customdata[1]}}/100<br>"
+                    + f"{t('map.hover.ke')} %{{customdata[2]}}<br>"
+                    + f"{t('map.hover.risk')} %{{customdata[3]}}/100<br>"
+                    + f"{t('map.hover.verdict')} %{{customdata[4]}}<extra></extra>"
+                ),
+            )
         )
-    )
+    fig = go.Figure(traces)
     fig.update_geos(
         projection_type="natural earth",
         showframe=False,
